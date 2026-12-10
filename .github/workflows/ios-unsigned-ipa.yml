@@ -1,0 +1,111 @@
+name: Build iOS unsigned IPA
+
+# 在 GitHub 的 macOS runner 上编译，产出未签名 .ipa（Sideloadly / AltStore 自行签名安装）
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main", "dev_ios" ]
+    paths:
+      - "iosApp/**"
+      - "shared/**"
+      - ".github/workflows/ios-unsigned-ipa.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          java -version || true
+          sw_vers
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build app (no codesign)
+        env:
+          EXPANDED_CODE_SIGN_IDENTITY: "-"
+          CODE_SIGNING_ALLOWED: "NO"
+        run: |
+          set -o pipefail
+          chmod +x ./gradlew
+          LOG="$RUNNER_TEMP/build.log"
+          SYM="$RUNNER_TEMP/sym"
+          {
+            echo "================ gradle framework ================"
+            ./gradlew :shared:linkReleaseFrameworkIosArm64 --no-daemon --stacktrace
+            echo "================ xcodebuild ================"
+            xcodebuild \
+              -project iosApp/iosApp.xcodeproj \
+              -target iosApp \
+              -configuration Release \
+              -sdk iphoneos \
+              -arch arm64 \
+              ONLY_ACTIVE_ARCH=NO \
+              SYMROOT="$SYM" \
+              OBJROOT="$RUNNER_TEMP/obj" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGN_ENTITLEMENTS="" \
+              EXPANDED_CODE_SIGN_IDENTITY="-" \
+              build
+            echo "================ package ================"
+            APP=$(find "$SYM" -name "*.app" -maxdepth 3 | head -n 1)
+            echo "app: $APP"
+            mkdir -p "$RUNNER_TEMP/out/Payload"
+            cp -R "$APP" "$RUNNER_TEMP/out/Payload/"
+            cd "$RUNNER_TEMP/out"
+            zip -qry shiguangschedule-unsigned.ipa Payload
+            ls -lh shiguangschedule-unsigned.ipa
+          } 2>&1 | tee "$LOG"
+
+      - name: Upload log (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/build.log
+          retention-days: 14
+
+      - name: Publish ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shiguangschedule-unsigned-ipa
+          path: ${{ runner.temp }}/out/shiguangschedule-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      # 挂到 Release：不登录也能拿到直链
+      - name: Publish to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ios-unsigned-${{ github.run_number }}
+          name: shiguangschedule iOS 未签名包 #${{ github.run_number }}
+          prerelease: true
+          body: 未签名 ipa，自行用 Sideloadly / AltStore 签名安装。最低系统 iOS 18.2。
+          files: ${{ runner.temp }}/out/shiguangschedule-unsigned.ipa
+
+      # 失败时把完整日志提交回仓库，便于远程排查
+      - name: Commit build log on failure
+        if: failure()
+        run: |
+          set +e
+          mkdir -p .ci
+          if [ -f "$RUNNER_TEMP/build.log" ]; then cp "$RUNNER_TEMP/build.log" .ci/build.log; else echo "no log captured" > .ci/build.log; fi
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git add .ci/build.log
+          git commit -m "ci: build log for run ${{ github.run_number }} [skip ci]"
+          git push
