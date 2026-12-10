@@ -1,0 +1,162 @@
+name: Build iOS unsigned IPA (dev_ios)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "dev_ios" ]
+    paths:
+      - "iosApp/**"
+      - "shared/**"
+      - ".github/workflows/ios-unsigned-ipa-dev.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version || true
+          java -version || true
+          sw_vers || true
+          xcodebuild -list -project iosApp/iosApp.xcodeproj || true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build and package
+        id: build
+        continue-on-error: true
+        run: |
+          set +e
+          chmod +x ./gradlew
+          LOG="$RUNNER_TEMP/build.log"
+          SYM="$RUNNER_TEMP/sym"
+          APP_OUT="$RUNNER_TEMP/out"
+          : > "$LOG"
+
+          {
+            echo "===== run ${{ github.run_number }} on $(date -u) branch ${{ github.ref_name }} ====="
+            echo "===== gradle framework ====="
+            ./gradlew :shared:linkReleaseFrameworkIosArm64 --no-daemon --stacktrace
+            echo "GRADLE_RC=$?"
+
+            echo "===== xcodebuild (target) ====="
+            xcodebuild \
+              -project iosApp/iosApp.xcodeproj \
+              -target iosApp \
+              -configuration Release \
+              -sdk iphoneos \
+              -arch arm64 \
+              ONLY_ACTIVE_ARCH=NO \
+              SYMROOT="$SYM" \
+              OBJROOT="$RUNNER_TEMP/obj" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGN_ENTITLEMENTS="" \
+              EXPANDED_CODE_SIGN_IDENTITY="-" \
+              build
+            RC=$?
+            echo "XCODE_TARGET_RC=$RC"
+
+            if [ $RC -ne 0 ]; then
+              echo "===== retry with scheme ====="
+              xcodebuild \
+                -project iosApp/iosApp.xcodeproj \
+                -scheme iosApp \
+                -configuration Release \
+                -sdk iphoneos \
+                -destination 'generic/platform=iOS' \
+                SYMROOT="$SYM" \
+                OBJROOT="$RUNNER_TEMP/obj2" \
+                CODE_SIGNING_ALLOWED=NO \
+                CODE_SIGNING_REQUIRED=NO \
+                CODE_SIGN_IDENTITY="" \
+                CODE_SIGN_ENTITLEMENTS="" \
+                EXPANDED_CODE_SIGN_IDENTITY="-" \
+                build
+              echo "XCODE_SCHEME_RC=$?"
+            fi
+
+            echo "===== package ====="
+            APP=$(find "$SYM" -name "*.app" -maxdepth 3 2>/dev/null | head -n 1)
+            echo "app: $APP"
+            if [ -n "$APP" ]; then
+              mkdir -p "$APP_OUT/Payload"
+              cp -R "$APP" "$APP_OUT/Payload/"
+              ( cd "$APP_OUT" && zip -qry shiguangschedule-unsigned.ipa Payload )
+              ls -lh "$APP_OUT/shiguangschedule-unsigned.ipa"
+            fi
+          } 2>&1 | tee -a "$LOG"
+
+          if [ -s "$APP_OUT/shiguangschedule-unsigned.ipa" ]; then
+            echo "BUILD_OK=yes" >> "$GITHUB_ENV"
+          else
+            echo "BUILD_OK=no" >> "$GITHUB_ENV"
+          fi
+          cp "$LOG" "$RUNNER_TEMP/build-final.log"
+
+      - name: Push log to repo
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set +e
+          LOG="$RUNNER_TEMP/build-final.log"
+          if [ ! -f "$LOG" ]; then echo "no log captured" > "$LOG"; fi
+          python3 - "$LOG" "${{ github.run_number }}" "$BRANCH" <<'PY'
+          import base64, json, os, sys, urllib.request
+          log_path, run_no, branch = sys.argv[1], sys.argv[2], sys.argv[3]
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          path = ".ci/build.log"
+          content = base64.b64encode(open(log_path, "rb").read()).decode()
+          api = f"https://api.github.com/repos/{repo}/contents/{path}"
+          headers = {"Authorization": f"Bearer {token}",
+                     "Accept": "application/vnd.github+json"}
+          sha = None
+          try:
+              req = urllib.request.Request(f"{api}?ref={branch}", headers=headers)
+              with urllib.request.urlopen(req) as r:
+                  sha = json.load(r).get("sha")
+          except Exception:
+              sha = None
+          body = {"message": f"ci: build log run {run_no}", "content": content, "branch": branch}
+          if sha:
+              body["sha"] = sha
+          req = urllib.request.Request(api, data=json.dumps(body).encode(),
+                                       headers={**headers, "Content-Type": "application/json"},
+                                       method="PUT")
+          try:
+              with urllib.request.urlopen(req) as r:
+                  print("log pushed:", r.status)
+          except Exception as e:
+              print("log push failed:", e)
+          PY
+
+      - name: Publish to Release
+        if: env.BUILD_OK == 'yes'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ios-unsigned-${{ github.run_number }}
+          name: shiguangschedule iOS 未签名包 #${{ github.run_number }}
+          prerelease: true
+          body: 从 dev_ios 分支编译的未签名 ipa，自行用 Sideloadly / AltStore 签名安装。
+          files: ${{ runner.temp }}/out/shiguangschedule-unsigned.ipa
+
+      - name: Fail if build failed
+        if: env.BUILD_OK != 'yes'
+        run: |
+          echo "build failed, see .ci/build.log"
+          exit 1
